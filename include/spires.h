@@ -48,7 +48,14 @@ typedef enum {
     SPIRES_NEURON_LIF_BIO,
     SPIRES_NEURON_FLIF_CAPUTO,
     SPIRES_NEURON_FLIF_GL,
-    SPIRES_NEURON_FLIF_DIFFUSIVE
+    SPIRES_NEURON_FLIF_DIFFUSIVE,
+    /* GL fractional neuron with no threshold: transmits gain*V + offset
+     * (spires_set_linear_output) instead of a spike. Same neuron_params
+     * layout as FLIF_GL; V_th, V_reset and t_ref are ignored. Not supported
+     * with plasticity or coarse-graining. Every synapse type works, but the
+     * linear-FOR theory (neuron_dropout_FOR.tex) assumes SPIRES_SYNAPSE_SIMPLE:
+     * the other types filter the transmitted values. */
+    SPIRES_NEURON_FLIF_GL_LINEAR
 } spires_neuron_type;
 
 /* Which synapse model governs the recurrent connections. Distinct from
@@ -124,7 +131,10 @@ typedef enum {
  *     [9] w_max
  *
  * Which rule a synapse gets follows the presynaptic neuron's identity, so
- * plasticity requires ei_mode = SPIRES_EI_PER_NEURON. */
+ * plasticity requires ei_mode = SPIRES_EI_PER_NEURON.
+ *
+ * Plasticity is not supported for SPIRES_NEURON_FLIF_GL_LINEAR: the traces
+ * assume 0/1 spikes. spires_reservoir_create returns SPIRES_ERR_INVALID_ARG. */
 typedef enum {
     SPIRES_PLASTICITY_NONE = 0,
     SPIRES_PLASTICITY_STDP
@@ -236,6 +246,7 @@ spires_status spires_train_rls(spires_reservoir *r,
                                size_t series_length,
                                double delta, double lambda);
 
+/* Not supported for SPIRES_NEURON_FLIF_GL_LINEAR (SPIRES_ERR_INVALID_ARG). */
 spires_status spires_coarse_grain(const spires_reservoir *r,
                                   double weight_threshold,
                                   spires_reservoir **out_r);
@@ -259,6 +270,37 @@ spires_status spires_read_reservoir_state(spires_reservoir *r, double *buffer);
  */
 spires_status spires_read_spike_state(spires_reservoir *r, double *buffer);
 
+/* Reads what each neuron transmitted to the network on the last step into a
+ * caller-provided buffer (length = num_neurons): the spike for spiking types,
+ * gain*V + offset for SPIRES_NEURON_FLIF_GL_LINEAR, 0 for failed neurons.
+ * No allocation.
+ */
+spires_status spires_read_output_state(spires_reservoir *r, double *buffer);
+
+/* Reads the total synaptic input each neuron received on the most recent
+ * spires_step: external (input_strength * W_in * u) plus recurrent
+ * (W * transmitted outputs of the previous step), without the bias. This is
+ * exactly the value the neuron update consumed, so feeding it to a copy of
+ * the neuron reproduces that update. NaN for neurons that were failed on
+ * that step, and for all neurons before the first step after creation or
+ * spires_reservoir_reset. With dt < 1, the value of the last micro-step.
+ * buffer_size is the buffer's size in bytes and must equal
+ * num_neurons * sizeof(double); a mismatch is SPIRES_ERR_INVALID_ARG.
+ * No allocation.
+ */
+spires_status spires_read_input_currents(const spires_reservoir *r, double *buffer,
+                                         size_t buffer_size);
+
+/* SPIRES_NEURON_FLIF_GL_LINEAR only. gain and offset have length num_neurons;
+ * either may be NULL to keep its current values (defaults gain = 1,
+ * offset = 0). Neuron j then transmits gain[j]*V_j + offset[j]. To match
+ * eq:linfor, pass gain = gamma and offset = r - gamma .* Vbar from the golden
+ * spiking run. The values are copied, and survive spires_reservoir_reset.
+ * SPIRES_ERR_INVALID_ARG for other neuron types.
+ */
+spires_status spires_set_linear_output(spires_reservoir *r,
+                                       const double *gain, const double *offset);
+
 /* Returns a newly malloc'd copy of the recurrent weight matrix W
  * (length = num_neurons * num_neurons, row-major). Caller must free().
  */
@@ -268,6 +310,20 @@ double *spires_copy_weights(const spires_reservoir *r);
  * (length = num_neurons * num_neurons, row-major). No allocation.
  */
 spires_status spires_read_weights(const spires_reservoir *r, double *buffer);
+
+/* Reads the input weight matrix W_in into a caller-provided buffer
+ * (row-major: buffer[i*num_inputs + k] is the weight from input k to
+ * neuron i). buffer_size is the buffer's size in bytes and must equal
+ * num_neurons * num_inputs * sizeof(double); a mismatch is
+ * SPIRES_ERR_INVALID_ARG.
+ * input_strength is NOT read or copied: the values are the raw W_in, and
+ * the reservoir applies input_strength * W_in * u, so the effective input
+ * weights are input_strength times these. The caller already knows
+ * input_strength from its config. Faults do not change W_in (a failed
+ * neuron is simply not updated). No allocation.
+ */
+spires_status spires_read_input_weights(const spires_reservoir *r, double *buffer,
+                                        size_t buffer_size);
 
 /* Compute current readout y = W_out * state (+ b). 
  * Caller provides an array sized to num_outputs. */
@@ -349,9 +405,24 @@ spires_status spires_fault_neuron(spires_reservoir *r, spires_fault_system *fs, 
    the neuron failed. Synaptic dynamic state (PSC traces, fractional history,
    STDP traces) is NOT restored -- a repaired neuron resumes with no
    accumulated history. Restoring an already-healthy neuron is a no-op, not
-   an error. */
+   an error. Refused (SPIRES_ERR_INVALID_ARG) after
+   spires_scale_recurrent_weights. */
 spires_status spires_restore_reservoir(spires_reservoir *r, spires_fault_system *fs);
 spires_status spires_restore_neuron(spires_reservoir *r, spires_fault_system *fs, size_t neuron_idx);
+
+/* Multiplies every recurrent weight by c (c > 0 and finite). On a faulted
+ * reservoir the failed rows and columns are zero, so this scales exactly
+ * the weights among surviving neurons. Does not change W_in, the readout,
+ * neuron state or the configured spectral_radius.
+ * A scaled reservoir can still be stepped, faulted and reset, but it can no
+ * longer be restored: spires_restore_reservoir and spires_restore_neuron
+ * return SPIRES_ERR_INVALID_ARG from then on. To get the unscaled reservoir
+ * back, destroy it and create a new one from the same config and seed
+ * (construction is deterministic).
+ * SPIRES_ERR_INVALID_ARG for a NULL handle, c <= 0, NaN or inf, or a
+ * reservoir with plasticity.
+ */
+spires_status spires_scale_recurrent_weights(spires_reservoir *r, double c);
 void spires_destroy_fault_system(spires_fault_system *fs);
 
 

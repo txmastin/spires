@@ -44,6 +44,10 @@ struct reservoir *create_reservoir(const struct reservoir_params *p)
     reservoir->synapse_params = p->synapse_params;
     reservoir->ei_mode = p->ei_mode;
     reservoir->neuron_sign = NULL;
+    reservoir->lin_gain = NULL;   /* allocated below for FLIF_GL_LINEAR only */
+    reservoir->lin_offset = NULL;
+    reservoir->last_input = NULL; /* allocated below, after failed_neurons */
+    reservoir->weights_scaled = 0;
 
     reservoir->plasticity.type = p->plasticity_type;
     reservoir->plasticity.params = p->plasticity_params;
@@ -95,7 +99,8 @@ struct reservoir *create_reservoir(const struct reservoir_params *p)
         for (size_t i = 0; i < p->num_neurons; i++) {
             free_neuron(reservoir->neurons[i], p->neuron_type);
         }
-        if (p->neuron_type == FLIF_GL && reservoir->shared_neuron_data != NULL) {
+        if ((p->neuron_type == FLIF_GL || p->neuron_type == FLIF_GL_LINEAR) &&
+            reservoir->shared_neuron_data != NULL) {
             free(reservoir->shared_neuron_data);
         }
         free(reservoir->neurons);
@@ -105,6 +110,60 @@ struct reservoir *create_reservoir(const struct reservoir_params *p)
         free(reservoir->plasticity.x_post_i);
         free(reservoir);
         return NULL;
+    }
+
+    /* NaN until the first step: no input has been received yet. */
+    reservoir->last_input = malloc(p->num_neurons * sizeof(double));
+    if (!reservoir->last_input) {
+        fprintf(stderr, "Error allocating memory for last_input.\n");
+        free(reservoir->failed_neurons);
+        for (size_t i = 0; i < p->num_neurons; i++) {
+            free_neuron(reservoir->neurons[i], p->neuron_type);
+        }
+        if ((p->neuron_type == FLIF_GL || p->neuron_type == FLIF_GL_LINEAR) &&
+            reservoir->shared_neuron_data != NULL) {
+            free(reservoir->shared_neuron_data);
+        }
+        free(reservoir->neurons);
+        free(reservoir->plasticity.x_pre_e);
+        free(reservoir->plasticity.x_post_e);
+        free(reservoir->plasticity.x_pre_i);
+        free(reservoir->plasticity.x_post_i);
+        free(reservoir);
+        return NULL;
+    }
+    for (size_t i = 0; i < p->num_neurons; i++)
+        reservoir->last_input[i] = NAN;
+
+    /* Linear neurons transmit lin_gain*V + lin_offset (see reservoir.h).
+       Defaults give raw V; spires_set_linear_output sets measured values. */
+    if (p->neuron_type == FLIF_GL_LINEAR) {
+        reservoir->lin_gain = malloc(p->num_neurons * sizeof(double));
+        reservoir->lin_offset = malloc(p->num_neurons * sizeof(double));
+        if (!reservoir->lin_gain || !reservoir->lin_offset) {
+            fprintf(stderr, "Error allocating memory for linear output gains and offsets.\n");
+            free(reservoir->lin_gain);
+            free(reservoir->lin_offset);
+            free(reservoir->failed_neurons);
+            free(reservoir->last_input);
+            for (size_t i = 0; i < p->num_neurons; i++) {
+                free_neuron(reservoir->neurons[i], p->neuron_type);
+            }
+            if (reservoir->shared_neuron_data != NULL) {
+                free(reservoir->shared_neuron_data);
+            }
+            free(reservoir->neurons);
+            free(reservoir->plasticity.x_pre_e);
+            free(reservoir->plasticity.x_post_e);
+            free(reservoir->plasticity.x_pre_i);
+            free(reservoir->plasticity.x_post_i);
+            free(reservoir);
+            return NULL;
+        }
+        for (size_t i = 0; i < p->num_neurons; i++) {
+            reservoir->lin_gain[i] = 1.0;
+            reservoir->lin_offset[i] = 0.0;
+        }
     }
 
     return reservoir;
@@ -175,7 +234,21 @@ double *run_reservoir(struct reservoir *r, double *input_series, size_t input_le
     return output_series;    
 }
 
-void step_reservoir(struct reservoir *r, const double *input_vector) 
+/* What neuron i sends to the rest of the network on this step: 0 for a
+ * failed neuron (fault.h), lin_gain*V + lin_offset for FLIF_GL_LINEAR (the
+ * linearized spike train of eq:spikelin), and the spike for every other type.
+ * For spiking types this is exactly what step_reservoir used before. */
+static inline double neuron_output(const struct reservoir *r, size_t i)
+{
+    if (r->failed_neurons[i])
+        return 0.0;
+    if (r->neuron_type == FLIF_GL_LINEAR)
+        return r->lin_gain[i] * get_neuron_state(r->neurons[i], r->neuron_type)
+               + r->lin_offset[i];
+    return get_neuron_spike(r->neurons[i], r->neuron_type);
+}
+
+void step_reservoir(struct reservoir *r, const double *input_vector)
 {
     if (!r) {
         fprintf(stderr, "Error running reservoir. Reservoir not initialized!\n");
@@ -201,13 +274,15 @@ void step_reservoir(struct reservoir *r, const double *input_vector)
                 input_vector, 1, 0.0, external_inputs, 1);
     
 
-    // --- Double buffer to hold spikes, which evolve at the micro-step scale ---
-    // doubled for parallel computation / preventing race conditions
+    // --- Double buffer to hold neuron outputs, which evolve at the micro-step scale ---
+    // doubled for parallel computation / preventing race conditions.
+    // Outputs are spikes for spiking neurons and gain*V + offset for
+    // FLIF_GL_LINEAR (see neuron_output); the names are kept from the spiking code.
     double last_spikes[num_neurons];
-    double new_spikes[num_neurons]; 
-    
+    double new_spikes[num_neurons];
+
     for (size_t i = 0; i < num_neurons; i++) {
-        last_spikes[i] = r->failed_neurons[i] ? 0.0 : get_neuron_spike(r->neurons[i], r->neuron_type);
+        last_spikes[i] = neuron_output(r, i);
     }
 
     // --- Internal simulation loop (the "micro-steps") ---
@@ -218,12 +293,13 @@ void step_reservoir(struct reservoir *r, const double *input_vector)
 
         #pragma omp parallel for // omp ftw
         for (size_t i = 0; i < num_neurons; i++) {
-            if (r->failed_neurons[i]) {new_spikes[i] = 0.0;} // skip processing for faulted neurons
+            if (r->failed_neurons[i]) {new_spikes[i] = 0.0; r->last_input[i] = NAN;} // skip processing for faulted neurons
             else {
                 double recurrent_input = synapse_row_dot(&r->W, i, effective_input);
                 double total_input = external_inputs[i] + recurrent_input;
+                r->last_input[i] = total_input;
                 update_neuron(r->neurons[i], r->neuron_type, total_input, r->dt);
-                new_spikes[i] = get_neuron_spike(r->neurons[i], r->neuron_type);
+                new_spikes[i] = neuron_output(r, i);
             }
         }
 
@@ -306,6 +382,42 @@ void read_reservoir_spikes(struct reservoir *reservoir, double *buffer)
         get_neuron_spike(reservoir->neurons[i], reservoir->neuron_type);
 }
 
+// reads what each neuron transmits to the network (see neuron_output) into buffer
+void read_reservoir_output(const struct reservoir *reservoir, double *buffer)
+{
+    for (size_t i = 0; i < reservoir->num_neurons; i++)
+        buffer[i] = neuron_output(reservoir, i);
+}
+
+// reads the total synaptic input each neuron received on the last step (see last_input)
+int read_reservoir_input(const struct reservoir *reservoir, double *buffer, size_t buffer_size)
+{
+    if (!reservoir || !reservoir->last_input || !buffer)
+        return -1;
+    const size_t input_size = reservoir->num_neurons * sizeof(double);
+    if (buffer_size != input_size) {
+        fprintf(stderr, "Error reading input currents: buffer_size is %zu bytes, last_input needs %zu.\n",
+                buffer_size, input_size);
+        return -1;
+    }
+    memcpy(buffer, reservoir->last_input, input_size);
+    return 0;
+}
+
+/* FLIF_GL_LINEAR only. Copies gain and/or offset (length num_neurons) into
+ * lin_gain/lin_offset; a NULL argument keeps the current values.
+ * Returns 0 on success, -1 for any other neuron type. */
+int set_linear_output(struct reservoir *reservoir, const double *gain, const double *offset)
+{
+    if (reservoir->neuron_type != FLIF_GL_LINEAR)
+        return -1;
+    if (gain)
+        memcpy(reservoir->lin_gain, gain, reservoir->num_neurons * sizeof(double));
+    if (offset)
+        memcpy(reservoir->lin_offset, offset, reservoir->num_neurons * sizeof(double));
+    return 0;
+}
+
 // copies the neuron->V for each neuron into state
 double *copy_reservoir_state(struct reservoir *reservoir)
 {
@@ -380,18 +492,30 @@ void free_reservoir(struct reservoir *reservoir)
         reservoir->neurons[i] = NULL;
     }
 
-    if (reservoir->neuron_type == FLIF_GL && reservoir->shared_neuron_data != NULL) {
+    /* GL coefficient array shared by the neurons (see get_shared_gl_coeffs in neuron.c) */
+    if ((reservoir->neuron_type == FLIF_GL || reservoir->neuron_type == FLIF_GL_LINEAR) &&
+        reservoir->shared_neuron_data != NULL) {
 		free(reservoir->shared_neuron_data);
 	}
+
+    /* Linear-output gains and offsets (allocated in create_reservoir) */
+    if (reservoir->neuron_type == FLIF_GL_LINEAR) {
+        free(reservoir->lin_gain);
+        free(reservoir->lin_offset);
+        reservoir->lin_gain = NULL;
+        reservoir->lin_offset = NULL;
+    }
 
     free(reservoir->neurons);
     free(reservoir->W_in);
     free(reservoir->W_out);
     free(reservoir->failed_neurons);
+    free(reservoir->last_input);
     synapse_free(&reservoir->W);
     reservoir->W_in = NULL;
     reservoir->W_out = NULL;
     reservoir->failed_neurons = NULL;
+    reservoir->last_input = NULL;
     free(reservoir);
     reservoir = NULL;
 }
@@ -694,6 +818,25 @@ int rescale_weights(struct reservoir *reservoir)
     return EXIT_SUCCESS;
 }
 
+/* Multiplies every stored recurrent weight by c (A5). Explicit zeros, such as
+ * failed neurons' rows and columns, stay zero, so on a faulted reservoir this
+ * scales exactly the surviving block. Does not change spectral_radius, which
+ * records the construction target. Returns -1 (nothing changed) for c <= 0,
+ * NaN or inf, or a reservoir with plasticity (STDP clips weights to W_max and
+ * would partly undo the scaling); 0 otherwise. */
+int scale_recurrent_weights(struct reservoir *reservoir, double c)
+{
+    if (!reservoir || !(c > 0.0) || !isfinite(c))
+        return -1;
+    if (reservoir->plasticity.type != PLASTICITY_NONE) {
+        fprintf(stderr, "scale_recurrent_weights: not supported with plasticity.\n");
+        return -1;
+    }
+    synapse_scale(&reservoir->W, c);
+    reservoir->weights_scaled = 1;
+    return 0;
+}
+
 int randomize_output_layer(struct reservoir *reservoir) 
 {
     if (reservoir == NULL) {
@@ -918,12 +1061,23 @@ void reset_reservoir(struct reservoir *reservoir)
         free_neuron(reservoir->neurons[i], reservoir->neuron_type);
         reservoir->neurons[i] = init_neuron(reservoir->neuron_type, reservoir->neuron_params, reservoir->dt, &local_ptr);
     }
+    /* No step has run since the reset. */
+    for (size_t i = 0; i < reservoir->num_neurons; i++)
+        reservoir->last_input[i] = NAN;
 }
 
 struct reservoir *coarse_grain_reservoir(const struct reservoir *r, double weight_threshold)
 {
     if (!r) {
         fprintf(stderr, "Error in coarse-graining: reservoir is NULL.\n");
+        return NULL;
+    }
+    /* Not supported for linear neurons: a merged neuron would get the
+     * default gain 1 and offset 0 rather than anything derived from the
+     * lin_gain/lin_offset of the neurons it replaces, silently changing what
+     * the network transmits. */
+    if (r->neuron_type == FLIF_GL_LINEAR) {
+        fprintf(stderr, "Error in coarse-graining: not supported for FLIF_GL_LINEAR.\n");
         return NULL;
     }
 
@@ -1143,6 +1297,28 @@ void read_reservoir_weights(const struct reservoir *r, double *buffer)
     if (!r || !r->W.n || !buffer)
         return;
     synapse_to_dense(&r->W, buffer);
+}
+
+/* Copies the raw input weight matrix W_in (num_neurons x num_inputs,
+ * row-major) into buffer. input_strength is NOT read or copied: step_reservoir
+ * applies it at run time (input_strength * W_in * u), so the effective input
+ * weights are input_strength times what this returns. buffer_size is the
+ * buffer's size in bytes and must equal num_neurons * num_inputs *
+ * sizeof(double). Returns 0 on success, -1 (buffer untouched) on a NULL
+ * argument or a size mismatch. */
+int read_reservoir_input_weights(const struct reservoir *r, double *buffer,
+                                 size_t buffer_size)
+{
+    if (!r || !r->W_in || !buffer)
+        return -1;
+    const size_t W_in_size = r->num_neurons * r->num_inputs * sizeof(double);
+    if (buffer_size != W_in_size) {
+        fprintf(stderr, "Error reading W_in: buffer_size is %zu bytes, W_in needs %zu.\n",
+                buffer_size, W_in_size);
+        return -1;
+    }
+    memcpy(buffer, r->W_in, W_in_size);
+    return 0;
 }
 
 double *copy_reservoir_readout(const struct reservoir *r)

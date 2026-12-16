@@ -186,6 +186,16 @@ int process_clamp_low(struct reservoir *r, struct fault_system *fs, size_t neuro
             neuron->V = fs->neuron_fault_state;
             break;
         }
+        case FLIF_GL_LINEAR: {
+            /* No spike field: 0.0 fills that slot. The clamped V is never
+               transmitted: a failed neuron sends 0 (neuron_output in
+               reservoir.c), offset included, as in the theory's F-all. */
+            struct flif_gl_linear_neuron *neuron = (struct flif_gl_linear_neuron *)(r->neurons[neuron_idx]);
+            // save neuron state
+            fs->saved_neuron_states[neuron_idx] = (struct neuron_state){neuron->V, 0.0};
+            neuron->V = fs->neuron_fault_state;
+            break;
+        }
         default: {
             fprintf(stderr, "Error, unknown neuron type: %d.\n", (int)r->neuron_type);
             return FAULT_ERROR;
@@ -250,6 +260,21 @@ static void restore_neuron_state(struct reservoir *r, size_t neuron_idx, struct 
             struct flif_diffusive_neuron *neuron = (struct flif_diffusive_neuron *)(r->neurons[neuron_idx]);
             neuron->V = s.V;
             neuron->spike = s.spike;
+            break;
+        }
+        case FLIF_GL_LINEAR: {
+            /* Only V. The GL history buffer was not advanced while the neuron
+               was failed (step_reservoir skips it), so it resumes as if no
+               time had passed, the same as FLIF_GL. */
+            struct flif_gl_linear_neuron *neuron = (struct flif_gl_linear_neuron *)(r->neurons[neuron_idx]);
+            neuron->V = s.V;
+            break;
+        }
+        default: {
+            /* process_clamp_low refuses unknown types, so this is reached only
+               if a type gains a clamp case without a matching restore case. */
+            fprintf(stderr, "Error restoring neuron %zu: unknown neuron type %d; "
+                            "membrane state not restored.\n", neuron_idx, (int)r->neuron_type);
             break;
         }
     }

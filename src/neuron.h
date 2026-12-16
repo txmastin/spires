@@ -6,14 +6,15 @@
 #include "neurons/flif_caputo.h"
 #include "neurons/flif_gl.h"
 #include "neurons/flif_diffusive.h"
-
+#include "neurons/flif_gl_linear.h"
 
 enum neuron_type {
     LIF_DISCRETE,
     LIF_BIO,
     FLIF_CAPUTO,
     FLIF_GL,
-    FLIF_DIFFUSIVE
+    FLIF_DIFFUSIVE,
+    FLIF_GL_LINEAR
 };
 
 void* init_neuron(enum neuron_type type, double *neuron_params, double dt, void **shared_neuron_data);

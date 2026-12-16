@@ -48,6 +48,22 @@ struct reservoir {
     uint64_t seed;              // seed this reservoir was built from
     struct spires_rng rng;      // per-reservoir stream; replaces global rand()
     int *failed_neurons;        // failed_neurons[i] == 1 => neuron i is clamped by the fault system (fault.h)
+    /* FLIF_GL_LINEAR only (NULL for every other neuron type), length
+     * num_neurons. Linear neuron i transmits lin_gain[i]*V_i + lin_offset[i]
+     * to the network instead of a spike. Defaults 1 and 0 (raw V). Owned by
+     * the reservoir rather than the neurons so they survive reset_reservoir. */
+    double *lin_gain;
+    double *lin_offset;
+    /* Total synaptic input (external + recurrent, without the bias) each
+     * neuron received on the most recent step, as passed to update_neuron.
+     * NaN for neurons failed on that step and for every neuron before the
+     * first step after creation or reset. With dt < 1, the last micro-step's
+     * value. Length num_neurons; allocated for every neuron type. */
+    double *last_input;
+    /* Set by scale_recurrent_weights (A5) and never cleared. While set, the
+     * recurrent weights no longer match the fault system's snapshot, so the
+     * API refuses to restore this reservoir; destroy it instead. */
+    int weights_scaled;
 };
 
 /* Construction parameters. Grouped so that adding one does not lengthen a
@@ -89,9 +105,16 @@ void free_reservoir(struct reservoir *reservoir);
 int init_weights(struct reservoir *reservoir);
 int randomize_output_layer(struct reservoir *reservoir);
 int rescale_weights(struct reservoir *reservoir);
+int scale_recurrent_weights(struct reservoir *reservoir, double c);
 int init_reservoir(struct reservoir *reservoir);
 void read_reservoir_state(struct reservoir *reservoir, double *buffer);
 void read_reservoir_spikes(struct reservoir *reservoir, double *buffer);
+void read_reservoir_output(const struct reservoir *reservoir, double *buffer);
+/* Copies last_input into buffer. 0 on success, -1 (buffer untouched) on a
+ * NULL argument or buffer_size != num_neurons * sizeof(double). */
+int  read_reservoir_input(const struct reservoir *reservoir, double *buffer,
+                          size_t buffer_size);
+int set_linear_output(struct reservoir *reservoir, const double *gain, const double *offset);
 double *copy_reservoir_state(struct reservoir *reservoir);
 void train_output_iteratively(struct reservoir *reservoir, double *target_vector, double lr);
 void train_output_ridge_regression(struct reservoir *reservoir, double *input_series,
@@ -103,6 +126,10 @@ void reset_reservoir(struct reservoir *reservoir);
 struct reservoir *coarse_grain_reservoir(const struct reservoir *r, double weight_threshold);
 double *copy_reservoir_weights(const struct reservoir *r);
 void    read_reservoir_weights(const struct reservoir *r, double *buffer);
+/* Raw W_in only; input_strength is not read or copied (see reservoir.c).
+ * 0 on success, -1 on a NULL argument or buffer_size mismatch. */
+int     read_reservoir_input_weights(const struct reservoir *r, double *buffer,
+                                     size_t buffer_size);
 double *copy_reservoir_readout(const struct reservoir *r);
 void    read_reservoir_readout(const struct reservoir *r, double *buffer);
 #endif // RESERVOIR_H

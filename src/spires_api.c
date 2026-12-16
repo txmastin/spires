@@ -26,6 +26,56 @@ struct spires_fault_system {
 	struct fault_system *impl; /* yes ahaha */
 };
 
+/* spires_neuron_type is cast straight across to the internal enum neuron_type
+   in spires_reservoir_create, so every member must keep the same value in
+   both. Add a pair here whenever a neuron type is added. */
+_Static_assert((int)SPIRES_NEURON_LIF_DISCRETE == (int)LIF_DISCRETE,
+               "spires_neuron_type and enum neuron_type have diverged");
+_Static_assert((int)SPIRES_NEURON_LIF_BIO == (int)LIF_BIO,
+               "spires_neuron_type and enum neuron_type have diverged");
+_Static_assert((int)SPIRES_NEURON_FLIF_CAPUTO == (int)FLIF_CAPUTO,
+               "spires_neuron_type and enum neuron_type have diverged");
+_Static_assert((int)SPIRES_NEURON_FLIF_GL == (int)FLIF_GL,
+               "spires_neuron_type and enum neuron_type have diverged");
+_Static_assert((int)SPIRES_NEURON_FLIF_DIFFUSIVE == (int)FLIF_DIFFUSIVE,
+               "spires_neuron_type and enum neuron_type have diverged");
+_Static_assert((int)SPIRES_NEURON_FLIF_GL_LINEAR == (int)FLIF_GL_LINEAR,
+               "spires_neuron_type and enum neuron_type have diverged");
+
+/* The other public config enums are cast across the same way. */
+_Static_assert((int)SPIRES_CONN_RANDOM == (int)RANDOM,
+               "spires_connectivity_type and enum connectivity_type have diverged");
+_Static_assert((int)SPIRES_CONN_SMALL_WORLD == (int)SMALL_WORLD,
+               "spires_connectivity_type and enum connectivity_type have diverged");
+_Static_assert((int)SPIRES_CONN_SCALE_FREE == (int)SCALE_FREE,
+               "spires_connectivity_type and enum connectivity_type have diverged");
+
+_Static_assert((int)SPIRES_SYNAPSE_SIMPLE == (int)SYNAPSE_SIMPLE,
+               "spires_synapse_type and enum synapse_type have diverged");
+_Static_assert((int)SPIRES_SYNAPSE_PSC_HOMOGENEOUS == (int)SYNAPSE_PSC_HOMOGENEOUS,
+               "spires_synapse_type and enum synapse_type have diverged");
+_Static_assert((int)SPIRES_SYNAPSE_PSC_HETEROGENEOUS == (int)SYNAPSE_PSC_HETEROGENEOUS,
+               "spires_synapse_type and enum synapse_type have diverged");
+_Static_assert((int)SPIRES_SYNAPSE_FRACTIONAL == (int)SYNAPSE_FRACTIONAL,
+               "spires_synapse_type and enum synapse_type have diverged");
+_Static_assert((int)SPIRES_SYNAPSE_FRACTIONAL_MULTIEXP == (int)SYNAPSE_FRACTIONAL_MULTIEXP,
+               "spires_synapse_type and enum synapse_type have diverged");
+
+_Static_assert((int)SPIRES_SYNAPSE_SPARSE == (int)SYNAPSE_SPARSE,
+               "spires_synapse_backend and enum synapse_backend have diverged");
+_Static_assert((int)SPIRES_SYNAPSE_DENSE == (int)SYNAPSE_DENSE,
+               "spires_synapse_backend and enum synapse_backend have diverged");
+
+_Static_assert((int)SPIRES_EI_PER_SYNAPSE == (int)EI_PER_SYNAPSE,
+               "spires_ei_mode and enum ei_mode have diverged");
+_Static_assert((int)SPIRES_EI_PER_NEURON == (int)EI_PER_NEURON,
+               "spires_ei_mode and enum ei_mode have diverged");
+
+_Static_assert((int)SPIRES_PLASTICITY_NONE == (int)PLASTICITY_NONE,
+               "spires_plasticity_type and enum plasticity_type have diverged");
+_Static_assert((int)SPIRES_PLASTICITY_STDP == (int)PLASTICITY_STDP,
+               "spires_plasticity_type and enum plasticity_type have diverged");
+
 /* --------------- lifecycle --------------- */
 spires_status spires_reservoir_create(const spires_reservoir_config *cfg,
                                       spires_reservoir **out_r)
@@ -46,6 +96,14 @@ spires_status spires_reservoir_create(const spires_reservoir_config *cfg,
     }
 
     if (cfg->plasticity_type != SPIRES_PLASTICITY_NONE) {
+        /* Linear neurons transmit gain*V + offset, but the STDP traces
+         * accumulate the transmitted values as if they were 0/1 spikes.
+         * Checked first so the real reason is reported. */
+        if (cfg->neuron_type == SPIRES_NEURON_FLIF_GL_LINEAR) {
+            fprintf(stderr, "plasticity is not supported for "
+                            "SPIRES_NEURON_FLIF_GL_LINEAR\n");
+            return SPIRES_ERR_INVALID_ARG;
+        }
         if (!cfg->plasticity_params) {
             fprintf(stderr, "plasticity_params must be set when plasticity is enabled\n");
             return SPIRES_ERR_INVALID_ARG;
@@ -244,6 +302,34 @@ spires_status spires_read_spike_state(spires_reservoir *r, double *buffer)
     return SPIRES_OK;
 }
 
+spires_status spires_read_output_state(spires_reservoir *r, double *buffer)
+{
+    if (!r || !r->impl || !buffer)
+        return SPIRES_ERR_INVALID_ARG;
+    read_reservoir_output(r->impl, buffer);
+    return SPIRES_OK;
+}
+
+/* The buffer_size check lives in read_reservoir_input. */
+spires_status spires_read_input_currents(const spires_reservoir *r, double *buffer,
+                                         size_t buffer_size)
+{
+    if (!r || !r->impl || !buffer)
+        return SPIRES_ERR_INVALID_ARG;
+    if (read_reservoir_input(r->impl, buffer, buffer_size) != 0)
+        return SPIRES_ERR_INVALID_ARG;
+    return SPIRES_OK;
+}
+
+spires_status spires_set_linear_output(spires_reservoir *r,
+                                       const double *gain, const double *offset)
+{
+    if (!r || !r->impl)
+        return SPIRES_ERR_INVALID_ARG;
+    return set_linear_output(r->impl, gain, offset) == 0 ? SPIRES_OK
+                                                         : SPIRES_ERR_INVALID_ARG;
+}
+
 double *spires_copy_weights(const spires_reservoir *r)
 {
     if (!r || !r->impl)
@@ -256,6 +342,18 @@ spires_status spires_read_weights(const spires_reservoir *r, double *buffer)
     if (!r || !r->impl || !buffer)
         return SPIRES_ERR_INVALID_ARG;
     read_reservoir_weights(r->impl, buffer);
+    return SPIRES_OK;
+}
+
+/* Raw W_in; input_strength is not read or copied (see spires.h). The
+ * buffer_size check lives in read_reservoir_input_weights. */
+spires_status spires_read_input_weights(const spires_reservoir *r, double *buffer,
+                                        size_t buffer_size)
+{
+    if (!r || !r->impl || !buffer)
+        return SPIRES_ERR_INVALID_ARG;
+    if (read_reservoir_input_weights(r->impl, buffer, buffer_size) != 0)
+        return SPIRES_ERR_INVALID_ARG;
     return SPIRES_OK;
 }
 
@@ -293,6 +391,13 @@ spires_status spires_coarse_grain(const spires_reservoir *r,
 {
     if (!r || !r->impl || !out_r)
         return SPIRES_ERR_INVALID_ARG;
+    /* Unsupported, not an internal failure: report it as a bad argument
+     * (coarse_grain_reservoir refuses it too). */
+    if (r->impl->neuron_type == FLIF_GL_LINEAR) {
+        fprintf(stderr, "coarse-graining is not supported for "
+                        "SPIRES_NEURON_FLIF_GL_LINEAR\n");
+        return SPIRES_ERR_INVALID_ARG;
+    }
 
     struct reservoir *impl = coarse_grain_reservoir(r->impl, weight_threshold);
     if (!impl)
@@ -390,6 +495,11 @@ spires_status spires_restore_reservoir(spires_reservoir *r, spires_fault_system 
 {
     if (!r || !fs || !r->impl || !fs->impl)
         return SPIRES_ERR_INVALID_ARG;
+    /* A5: a scaled reservoir is never restored (restore would rewrite only the
+       failed rows and columns, leaving the survivors scaled). Destroy it and
+       build a fresh one from (config, seed) instead. */
+    if (r->impl->weights_scaled)
+        return SPIRES_ERR_INVALID_ARG;
 
     if (restore_reservoir(r->impl, fs->impl) != FAULT_OK)
         return SPIRES_ERR_INTERNAL;
@@ -400,9 +510,21 @@ spires_status spires_restore_neuron(spires_reservoir *r, spires_fault_system *fs
 {
     if (!r || !fs || !r->impl || !fs->impl)
         return SPIRES_ERR_INVALID_ARG;
+    /* A5: see spires_restore_reservoir. */
+    if (r->impl->weights_scaled)
+        return SPIRES_ERR_INVALID_ARG;
 
     if (restore_neuron(r->impl, fs->impl, neuron_idx) != FAULT_OK)
         return SPIRES_ERR_INTERNAL;
+    return SPIRES_OK;
+}
+
+spires_status spires_scale_recurrent_weights(spires_reservoir *r, double c)
+{
+    if (!r || !r->impl)
+        return SPIRES_ERR_INVALID_ARG;
+    if (scale_recurrent_weights(r->impl, c) != 0)
+        return SPIRES_ERR_INVALID_ARG;
     return SPIRES_OK;
 }
 
