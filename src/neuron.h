@@ -7,6 +7,8 @@
 #include "neurons/flif_gl.h"
 #include "neurons/flif_diffusive.h"
 #include "neurons/flif_gl_linear.h"
+#include "neurons/lif_powerlaw_refractory.h"
+
 
 enum neuron_type {
     LIF_DISCRETE,
@@ -15,6 +17,7 @@ enum neuron_type {
     FLIF_GL,
     FLIF_DIFFUSIVE,
     FLIF_GL_LINEAR
+    LIF_POWERLAW_REFRACTORY
 };
 
 void* init_neuron(enum neuron_type type, double *neuron_params, double dt, void **shared_neuron_data);

@@ -56,6 +56,7 @@ typedef enum {
      * linear-FOR theory (neuron_dropout_FOR.tex) assumes SPIRES_SYNAPSE_SIMPLE:
      * the other types filter the transmitted values. */
     SPIRES_NEURON_FLIF_GL_LINEAR
+    SPIRES_NEURON_LIF_POWERLAW_REFRACTORY  /* integer order; random power-law refractory period */
 } spires_neuron_type;
 
 /* Which synapse model governs the recurrent connections. Distinct from
@@ -181,6 +182,14 @@ typedef struct {
      * a reproducible network rather than a different one each run. Pass
      * spires_random_seed() to opt in to per-run variation. */
     uint64_t seed;
+    /* Washout. When use_washout is non-zero, the first `washout` reservoir
+     * states after each reset are excluded from training, so the readout is
+     * not fitted to the start-up transient: spires_train_ridge drops them
+     * from the fit, spires_train_rls steps through them without updating,
+     * and spires_train_online makes no update until `washout` steps have
+     * passed since the last reset. Zero-initialised, it is off. */
+    int    use_washout;
+    size_t washout;                /* in steps (input samples) */
 } spires_reservoir_config;
 
 /* Nondeterministic seed for spires_reservoir_config.seed. Use only when a
@@ -364,17 +373,20 @@ enum spires_metric_kind { SPIRES_METRIC_AUROC = 0, SPIRES_METRIC_AUPRC = 1 };
 
 struct spires_opt_score {
 	double	lambda_var;       /* penalty on std(metric) */
-	double	lambda_cost;      /* penalty on cost proxy */
-	int	metric;           /* enum spires_metric_kind */
+	int	metric;           /* reserved; currently ignored */
 	int	_reserved_i0;
 };
 
 struct spires_opt_result {
 	spires_reservoir_config  best_config;
         double                   best_log10_ridge;
-	double	                 best_score;   /* mean − λ_var*std − λ_cost*cost */
+	double	                 best_score;   /* mean − λ_var*std */
 	double	                 metric_mean;
 	double	                 metric_std;
+	double	                 best_alpha;   /* best fractional order α (Caputo, GL);
+	                                          NaN for models without one. best_config's
+	                                          neuron_params still points to the caller's
+	                                          array, which the optimizer does not modify */
 };
 
 int spires_optimize(const spires_reservoir_config *base_config,

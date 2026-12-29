@@ -67,8 +67,8 @@ void *init_neuron(enum neuron_type type, double *neuron_params, double dt, void 
             neuron = (struct flif_gl_linear_neuron *)init_flif_gl_linear(neuron_params, dt,
                          get_shared_gl_coeffs(neuron_params, dt, shared_neuron_data));
             break;
-        case FLIF_DIFFUSIVE:
-            neuron = (struct flif_diffusive_neuron *)init_flif_diffusive(neuron_params, dt);
+        case LIF_POWERLAW_REFRACTORY:
+            neuron = (struct lif_powerlaw_refractory_neuron *)init_lif_powerlaw_refractory(neuron_params, dt);
             break;
         default:
             _handle_unknown_neuron_type(__func__);
@@ -97,6 +97,8 @@ void update_neuron(void *neuron, enum neuron_type type, double input, double dt)
             break;
         case FLIF_DIFFUSIVE:
             update_flif_diffusive((struct flif_diffusive_neuron *)neuron, input, dt);
+        case LIF_POWERLAW_REFRACTORY:
+            update_lif_powerlaw_refractory((struct lif_powerlaw_refractory_neuron *)neuron, input, dt);
             break;
         default:
             _handle_unknown_neuron_type(__func__);
@@ -124,6 +126,8 @@ double get_neuron_state(void *neuron, enum neuron_type type)
             break;
         case FLIF_DIFFUSIVE:
             val = ((struct flif_diffusive_neuron *)neuron)->V;
+        case LIF_POWERLAW_REFRACTORY:
+            val = ((struct lif_powerlaw_refractory_neuron *)neuron)->V;
             break;
         default:
             _handle_unknown_neuron_type(__func__);
@@ -151,6 +155,8 @@ void set_neuron_state(void *neuron, enum neuron_type type, double V)
             break;
         case FLIF_DIFFUSIVE:
             ((struct flif_diffusive_neuron *)neuron)->V = V;
+        case LIF_POWERLAW_REFRACTORY:
+            ((struct lif_powerlaw_refractory_neuron *)neuron)->V = V;
             break;
         default:
             _handle_unknown_neuron_type(__func__);
@@ -178,6 +184,8 @@ double get_neuron_spike(void *neuron, enum neuron_type type)
             break;
         case FLIF_DIFFUSIVE:
             spike = ((struct flif_diffusive_neuron *)neuron)->spike;
+        case LIF_POWERLAW_REFRACTORY:
+            spike = ((struct lif_powerlaw_refractory_neuron *)neuron)->spike;
             break;
         default:
             _handle_unknown_neuron_type(__func__);
@@ -206,6 +214,8 @@ void free_neuron(void *neuron, enum neuron_type type)
             break;
         case FLIF_DIFFUSIVE:
             free_flif_diffusive((struct flif_diffusive_neuron *)neuron);
+        case LIF_POWERLAW_REFRACTORY:
+            free_lif_powerlaw_refractory((struct lif_powerlaw_refractory_neuron *)neuron);
             break;
     }
     neuron = NULL;
